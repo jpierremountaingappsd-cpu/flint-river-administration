@@ -1,4 +1,3 @@
-
 require("dotenv").config();
 
 const fs = require("node:fs");
@@ -9,22 +8,13 @@ const {
   Collection,
   GatewayIntentBits,
   Partials,
-  Events
+  Events,
+  MessageFlags
 } = require("discord.js");
 
-const {
-  db,
-  initializeDatabase,
-  logAction
-} = require("./database/db");
-
-const {
-  refreshStaffDirectory
-} = require("./staffDirectory");
-
-const {
-  handleTicketInteraction
-} = require("./ticketSystem");
+const { db, initializeDatabase, logAction } = require("./database/db");
+const { refreshStaffDirectory } = require("./staffDirectory");
+const { handleTicketInteraction } = require("./ticketSystem");
 
 // Check required environment variables
 if (!process.env.DISCORD_TOKEN) {
@@ -37,15 +27,20 @@ if (!process.env.ADMIN_INBOX_CHANNEL_ID) {
   process.exit(1);
 }
 
+// Safety net: log instead of crashing on stray promise rejections
+process.on("unhandledRejection", error => {
+  console.error("Unhandled rejection:", error);
+});
+
 // Initialize database
 initializeDatabase();
 
-// Create Discord client
+// Create Discord client.
+// MessageContent is not required for DMs, so it is intentionally omitted.
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
-    GatewayIntentBits.DirectMessages,
-    GatewayIntentBits.MessageContent
+    GatewayIntentBits.DirectMessages
   ],
   partials: [Partials.Channel]
 });
@@ -53,15 +48,12 @@ const client = new Client({
 client.commands = new Collection();
 
 // Load slash commands
-const commandFiles = fs.readdirSync(
-  path.join(__dirname, "commands")
-).filter(file => file.endsWith(".js"));
+const commandFiles = fs
+  .readdirSync(path.join(__dirname, "commands"))
+  .filter(file => file.endsWith(".js"));
 
 for (const file of commandFiles) {
-  const command = require(
-    path.join(__dirname, "commands", file)
-  );
-
+  const command = require(path.join(__dirname, "commands", file));
   client.commands.set(command.data.name, command);
 }
 
@@ -71,7 +63,6 @@ client.once(Events.ClientReady, async readyClient => {
     `Ready! Logged in as ${readyClient.user.tag} | Process: ${process.pid}`
   );
 
-  // Publish or update the staff directory
   try {
     await refreshStaffDirectory(readyClient);
   } catch (error) {
@@ -83,14 +74,7 @@ client.once(Events.ClientReady, async readyClient => {
 client.on(Events.MessageCreate, async message => {
   if (message.author.bot || message.guild) return;
 
-  // Diagnostic information for incoming DMs
-  console.log(
-    `[DM DEBUG] Received Message ID: ${message.id} | ` +
-    `User: ${message.author.id} | Process: ${process.pid}`
-  );
-
   const content = message.content.trim();
-
   if (!content && message.attachments.size === 0) return;
 
   try {
@@ -99,9 +83,7 @@ client.on(Events.MessageCreate, async message => {
     );
 
     if (!inbox || !inbox.isTextBased()) {
-      console.error(
-        "Administration inbox channel was not found."
-      );
+      console.error("Administration inbox channel was not found.");
       return;
     }
 
@@ -117,10 +99,7 @@ client.on(Events.MessageCreate, async message => {
       const result = db.prepare(`
         INSERT INTO inbox_tickets (discord_id, username)
         VALUES (?, ?)
-      `).run(
-        message.author.id,
-        message.author.username
-      );
+      `).run(message.author.id, message.author.username);
 
       ticket = db.prepare(
         "SELECT * FROM inbox_tickets WHERE id = ?"
@@ -131,22 +110,17 @@ client.on(Events.MessageCreate, async message => {
 
     const attachmentText = message.attachments.size
       ? "\nAttachments: " +
-        [...message.attachments.values()]
-          .map(file => file.url)
-          .join("\n")
+        [...message.attachments.values()].map(file => file.url).join("\n")
       : "";
 
+    // Full text is stored in the database
     const savedMessage = content + attachmentText;
 
     db.prepare(`
       INSERT INTO inbox_messages
       (ticket_id, sender_id, message, direction)
       VALUES (?, ?, ?, 'Incoming')
-    `).run(
-      ticket.id,
-      message.author.id,
-      savedMessage
-    );
+    `).run(ticket.id, message.author.id, savedMessage);
 
     logAction(
       "INBOX_MESSAGE_RECEIVED",
@@ -155,26 +129,31 @@ client.on(Events.MessageCreate, async message => {
       `Enquiry #${ticket.id}`
     );
 
-    console.log(
-      `[DM DEBUG] Sending inbox copy | Message ID: ${message.id} | ` +
-      `Ticket: #${ticket.id} | Process: ${process.pid}`
-    );
+    // Discord caps messages at 2000 characters, so trim the forwarded copy
+    const MAX_BODY = 1500;
+    let body = savedMessage || "(Attachment only)";
+    if (body.length > MAX_BODY) {
+      body =
+        body.slice(0, MAX_BODY) +
+        "\n… (truncated — full message saved in the database)";
+    }
 
-    await inbox.send({
-      content:
-        `**${isNewTicket ? "NEW ENQUIRY" : "NEW MESSAGE"} — #${ticket.id}**\n` +
-        `**From:** ${message.author.tag}\n` +
-        `**User ID:** ${message.author.id}\n` +
-        `**Status:** ${ticket.status}\n\n` +
-        `${savedMessage || "(Attachment only)"}`
-    });
+    try {
+      await inbox.send({
+        content:
+          `**${isNewTicket ? "NEW ENQUIRY" : "NEW MESSAGE"} — #${ticket.id}**\n` +
+          `**From:** ${message.author.tag}\n` +
+          `**User ID:** ${message.author.id}\n` +
+          `**Status:** ${ticket.status}\n\n` +
+          body,
+        // Never let user-supplied text ping anyone
+        allowedMentions: { parse: [] }
+      });
+    } catch (error) {
+      console.error("Inbox copy error:", error);
+    }
 
     if (isNewTicket) {
-      console.log(
-        `[DM DEBUG] Sending acknowledgement | Message ID: ${message.id} | ` +
-        `Process: ${process.pid}`
-      );
-
       await message.author.send(
         `Thank you for contacting Costa Coffee. ` +
         `Your enquiry has been received and assigned reference **#${ticket.id}**. ` +
@@ -183,7 +162,6 @@ client.on(Events.MessageCreate, async message => {
         console.error("DM acknowledgement error:", error);
       });
     }
-
   } catch (error) {
     console.error("Inbox forwarding error:", error);
   }
@@ -192,28 +170,21 @@ client.on(Events.MessageCreate, async message => {
 // Handle ticket interactions and slash commands
 client.on(Events.InteractionCreate, async interaction => {
   try {
-    // Handle ticket dropdowns and buttons
     const handled = await handleTicketInteraction(interaction);
-
     if (handled) return;
 
-    // Handle slash commands
     if (!interaction.isChatInputCommand()) return;
 
-    const command = client.commands.get(
-      interaction.commandName
-    );
-
+    const command = client.commands.get(interaction.commandName);
     if (!command) return;
 
     await command.execute(interaction);
-
   } catch (error) {
     console.error("Interaction error:", error);
 
     const response = {
       content: "Something went wrong while processing your request.",
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     };
 
     if (interaction.replied || interaction.deferred) {
@@ -224,5 +195,4 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 });
 
-// Log in to Discord
 client.login(process.env.DISCORD_TOKEN);
