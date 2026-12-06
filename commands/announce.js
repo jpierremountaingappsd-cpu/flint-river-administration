@@ -6,10 +6,13 @@ const {
 
 const { isSchoolAdmin } = require("../utils");
 
+// Prevent the same interaction from being processed twice
+const processedAnnouncements = new Set();
+
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("announce")
-    .setDescription("Publish a school announcement.")
+    .setDescription("Publish a Costa Coffee announcement.")
     .addChannelOption(option =>
       option
         .setName("channel")
@@ -26,12 +29,27 @@ module.exports = {
     ),
 
   async execute(interaction) {
+    // Check authorization
     if (!isSchoolAdmin(interaction.member)) {
       return interaction.reply({
         content: "You are not authorized to publish announcements.",
         ephemeral: true
       });
     }
+
+    // Prevent duplicate execution of the same interaction
+    if (processedAnnouncements.has(interaction.id)) {
+      console.warn(
+        `[ANNOUNCE DEBUG] Duplicate interaction blocked: ${interaction.id}`
+      );
+      return;
+    }
+
+    processedAnnouncements.add(interaction.id);
+
+    console.log(
+      `[ANNOUNCE DEBUG] Processing interaction: ${interaction.id} | Process: ${process.pid}`
+    );
 
     const channel = interaction.options.getChannel("channel");
     const message = interaction.options.getString("message", true);
@@ -45,17 +63,29 @@ module.exports = {
       });
 
       await interaction.reply({
-        content: `Announcement published in ${channel}.`,
+        content: `Announcement successfully published in ${channel}.`,
         ephemeral: true
       });
 
     } catch (error) {
       console.error("Announcement error:", error);
 
-      await interaction.reply({
+      const response = {
         content: "Unable to publish the announcement. Check the bot's channel permissions.",
         ephemeral: true
-      });
+      };
+
+      if (interaction.replied || interaction.deferred) {
+        await interaction.followUp(response).catch(() => {});
+      } else {
+        await interaction.reply(response).catch(() => {});
+      }
+
+    } finally {
+      // Keep a short-lived record to prevent immediate duplicate execution
+      setTimeout(() => {
+        processedAnnouncements.delete(interaction.id);
+      }, 60_000);
     }
   }
 };
